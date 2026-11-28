@@ -1172,10 +1172,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
       ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
     };
+    // Claude already emitted a successful terminal result; the non-zero exit only
+    // comes from our own post-result cleanup SIGTERM/SIGKILL of a lingering
+    // background task. Report the run as a clean exit so it is not marked failed.
+    const stoppedAfterSuccess = !failed && parsedSucceeded && Boolean(proc.terminalResultCleanup?.stopped);
 
     return {
-      exitCode: proc.exitCode,
-      signal: proc.signal,
+      exitCode: stoppedAfterSuccess ? 0 : proc.exitCode,
+      signal: stoppedAfterSuccess ? null : proc.signal,
       timedOut: false,
       errorMessage,
       errorCode: resolvedErrorCode,
