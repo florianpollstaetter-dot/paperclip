@@ -179,7 +179,7 @@ function getZonedMinuteFormatter(timeZone: string) {
   if (!formatter) {
     formatter = new Intl.DateTimeFormat("en-US", {
       timeZone,
-      hour12: false,
+      hourCycle: "h23",
       year: "numeric",
       month: "numeric",
       day: "numeric",

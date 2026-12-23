@@ -17,6 +17,19 @@ describe("nextCronTickInTimeZone formatter caching", () => {
     expect(next!.toISOString()).toBe("2026-07-01T10:30:00.000Z");
   });
 
+  it("treats local midnight as hour 0, not 24 (KIN-8667)", () => {
+    // 21:17 Europe/Berlin (CET, UTC+1) is 20:17 UTC. With `hour12: false`
+    // Intl reported midnight as "24", so the 00:17 slot never matched and the
+    // next tick jumped to 03:17.
+    const next = nextCronTickInTimeZone(
+      "17 */3 * * *",
+      "Europe/Berlin",
+      new Date("2026-12-22T20:17:00Z"),
+    );
+    expect(next).not.toBeNull();
+    expect(next!.toISOString()).toBe("2026-12-22T23:17:00.000Z");
+  });
+
   it("does not construct a new Intl.DateTimeFormat per minute-step", () => {
     const RealDateTimeFormat = Intl.DateTimeFormat;
     let constructions = 0;
