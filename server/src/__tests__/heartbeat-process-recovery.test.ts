@@ -6305,6 +6305,126 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     )).toBe(true);
   });
 
+  // Finishes `issueId` from inside Postgres at an exact point of the sweep, the way
+  // an agent's own `done` lands while the sweep is still running.
+  async function withIssueFinishedOn(
+    input: { event: string; when: string; issueId: string },
+    run: () => Promise<void>,
+  ) {
+    await db.execute(sql.raw(`
+      create function test_finish_issue() returns trigger language plpgsql as $$
+      begin
+        update issues set status = 'done', completed_at = now() where id = '${input.issueId}';
+        return null;
+      end $$;
+    `));
+    await db.execute(sql.raw(`
+      create trigger test_finish_issue after ${input.event}
+      for each row when (${input.when}) execute function test_finish_issue();
+    `));
+    try {
+      await run();
+    } finally {
+      await db.execute(sql.raw("drop function test_finish_issue() cascade"));
+    }
+  }
+
+  async function expectFinishedIssueUntouched(issueId: string) {
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
+    expect(issue?.status).toBe("done");
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, issueId))).toHaveLength(0);
+    const activity = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+    expect(activity.filter((row) => row.action === "issue.updated")).toHaveLength(0);
+    const wakes = await db.select().from(agentWakeupRequests)
+      .where(sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`);
+    expect(wakes).toHaveLength(1);
+  }
+
+  it("leaves an issue alone that finishes after the sweep loaded it, and still blocks the one that hangs", async () => {
+    const stranded = {
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "issue_continuation_needed",
+    } as const;
+    const first = await seedStrandedIssueFixture(stranded);
+    const second = await seedStrandedIssueFixture(stranded);
+    const heartbeat = heartbeatService(db);
+
+    // Whichever issue the sweep blocks first, the other one finishes at that moment.
+    await db.execute(sql.raw(`
+      create function test_finish_other_issue() returns trigger language plpgsql as $$
+      begin
+        update issues set status = 'done', completed_at = now()
+          where id in ('${first.issueId}', '${second.issueId}') and id <> new.id and status = 'in_progress';
+        return null;
+      end $$;
+    `));
+    await db.execute(sql.raw(`
+      create trigger test_finish_other_issue after update on issues
+      for each row when (new.status = 'blocked' and old.status = 'in_progress')
+      execute function test_finish_other_issue();
+    `));
+    let result: Awaited<ReturnType<typeof heartbeat.reconcileStrandedAssignedIssues>>;
+    try {
+      result = await heartbeat.reconcileStrandedAssignedIssues();
+    } finally {
+      await db.execute(sql.raw("drop function test_finish_other_issue() cascade"));
+    }
+
+    expect(result.escalated).toBe(1);
+    const [hanging, finished] = result.issueIds[0] === first.issueId ? [first, second] : [second, first];
+    expect(result.issueIds).toEqual([hanging.issueId]);
+    const hangingIssue = await db.select().from(issues).where(eq(issues.id, hanging.issueId)).then((rows) => rows[0]);
+    expect(hangingIssue?.status).toBe("blocked");
+    await expectFinishedIssueUntouched(finished.issueId);
+    expect(
+      await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, finished.issueId)),
+    ).toHaveLength(0);
+  });
+
+  it("does not block an issue that finishes between the re-check and the status write", async () => {
+    const { issueId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "issue_continuation_needed",
+    });
+    const heartbeat = heartbeatService(db);
+
+    await withIssueFinishedOn({
+      event: "insert on issue_recovery_actions",
+      when: `new.source_issue_id = '${issueId}'`,
+      issueId,
+    }, async () => {
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(result.escalated).toBe(0);
+    });
+
+    await expectFinishedIssueUntouched(issueId);
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(actions.map((row) => row.status)).toEqual(["cancelled"]);
+  });
+
+  it("does not re-block an issue that finishes while its recovery owner is being woken", async () => {
+    const { issueId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      retryReason: "issue_continuation_needed",
+    });
+    const heartbeat = heartbeatService(db);
+
+    await withIssueFinishedOn({
+      event: "insert on agent_wakeup_requests",
+      when: `new.payload ->> 'issueId' = '${issueId}'`,
+      issueId,
+    }, async () => {
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(result.escalated).toBe(1);
+    });
+
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0] ?? null);
+    expect(issue?.status).toBe("done");
+  });
+
   it("redacts error-code-only stranded recovery failures in issue copy", async () => {
     const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
       status: "in_progress",

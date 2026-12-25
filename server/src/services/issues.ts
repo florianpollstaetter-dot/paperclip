@@ -4395,6 +4395,17 @@ async function countBlockedInboxIssues(dbOrTx: any, companyId: string, filters?:
   }, 0);
 }
 
+export type IssueUpdateExpectation = Pick<
+  typeof issues.$inferSelect,
+  "status" | "assigneeAgentId" | "assigneeUserId"
+>;
+
+export function issueMatchesExpectation(current: IssueUpdateExpectation, expected: IssueUpdateExpectation) {
+  return current.status === expected.status &&
+    current.assigneeAgentId === expected.assigneeAgentId &&
+    current.assigneeUserId === expected.assigneeUserId;
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -7540,6 +7551,11 @@ export function issueService(db: Db) {
         blockedByIssueIds?: string[];
         actorAgentId?: string | null;
         actorUserId?: string | null;
+        /**
+         * Apply the update only while the row still has this status and
+         * assignee. Checked under the row lock; returns null on a mismatch.
+         */
+        expectedCurrent?: IssueUpdateExpectation;
       },
       dbOrTx: any = db,
       postCommitActivityPublications?: ActivityPublication[],
@@ -7558,8 +7574,10 @@ export function issueService(db: Db) {
         blockedByIssueIds,
         actorAgentId,
         actorUserId,
+        expectedCurrent,
         ...issueData
       } = data;
+      if (expectedCurrent && !issueMatchesExpectation(existing, expectedCurrent)) return null;
       const isolatedWorkspacesEnabled = (await instanceSettings.getExperimental()).enableIsolatedWorkspaces;
       if (!isolatedWorkspacesEnabled) {
         delete issueData.executionWorkspaceId;
@@ -7713,6 +7731,7 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (expectedCurrent && !issueMatchesExpectation(receiptExisting, expectedCurrent)) return null;
         const [previousLabelsByIssueId, previousRelationSummaries] = await Promise.all([
           nextLabelIds !== undefined
             ? labelMapForIssues(tx, [id])

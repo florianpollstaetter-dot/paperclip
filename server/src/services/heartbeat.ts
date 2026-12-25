@@ -6934,12 +6934,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       attempt: input.attempt,
       maxAttempts: input.maxAttempts,
     });
-    await recovery.escalateStrandedAssignedIssue({
+    const escalated = await recovery.escalateStrandedAssignedIssue({
       issue,
       previousStatus: issue.status,
       latestRun: input.run,
       comment: body,
     });
+    if (!escalated) return null;
     await addPlanApprovalResumeFailureCommentOnce({
       issueId: issue.id,
       run: input.run,
