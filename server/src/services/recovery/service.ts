@@ -40,7 +40,7 @@ import { budgetService } from "../budgets.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
-import { TERMINAL_HEARTBEAT_RUN_STATUSES, issueService } from "../issues.js";
+import { TERMINAL_HEARTBEAT_RUN_STATUSES, issueMatchesExpectation, issueService } from "../issues.js";
 import {
   applyIssueMonitorPolicyTransition,
   normalizeIssueExecutionPolicy,
@@ -3124,12 +3124,39 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     ].join("\n");
   }
 
+  // The reconcile sweep loads every candidate up front, so an issue can be
+  // finished, handed over or reviewed before its turn comes. Recovery writes are
+  // bound to the state the decision was made on so they never undo that.
+  function issueExpectation(issue: typeof issues.$inferSelect) {
+    return {
+      status: issue.status,
+      assigneeAgentId: issue.assigneeAgentId,
+      assigneeUserId: issue.assigneeUserId,
+    };
+  }
+
+  async function issueStillMatches(issue: typeof issues.$inferSelect) {
+    const [current] = await db
+      .select({
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+      })
+      .from(issues)
+      .where(eq(issues.id, issue.id))
+      .limit(1);
+    return Boolean(current) && issueMatchesExpectation(current, issueExpectation(issue));
+  }
+
   async function escalateStrandedRecoveryIssueInPlace(input: {
     issue: typeof issues.$inferSelect;
     previousStatus: StrandedPreviousStatus;
     latestRun: LatestIssueRun;
   }) {
-    const updated = await issuesSvc.update(input.issue.id, { status: "blocked" });
+    const updated = await issuesSvc.update(input.issue.id, {
+      status: "blocked",
+      expectedCurrent: issueExpectation(input.issue),
+    });
     if (!updated) return null;
 
     const prefix = await getCompanyIssuePrefix(input.issue.companyId);
@@ -3247,7 +3274,11 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     const blockedByIssueIds = [...new Set([...existingBlockers.map((row) => row.id), ...openChildren.map((row) => row.id)])];
     if (blockedByIssueIds.length === 0) return null;
 
-    const updated = await issuesSvc.update(issue.id, { status: "blocked", blockedByIssueIds });
+    const updated = await issuesSvc.update(issue.id, {
+      status: "blocked",
+      blockedByIssueIds,
+      expectedCurrent: issueExpectation(issue),
+    });
     if (!updated) return null;
 
     const waitingOn = formatIssueLinksForComment([...openChildren, ...existingBlockers]);
@@ -3316,6 +3347,8 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       });
     }
 
+    if (!(await issueStillMatches(input.issue))) return null;
+
     const recoveryCause = resolveStrandedRecoveryCause(input.latestRun, input.recoveryCause);
     const recoveryAction = await ensureSourceScopedStrandedRecoveryAction({
       issue: input.issue,
@@ -3328,22 +3361,39 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     const isProviderQuotaWait = recoveryCause === "provider_quota" &&
       !recoveryAction.ownerAgentId &&
       Boolean(recoveryAction.returnOwnerAgentId);
-    if (isProviderQuotaWait && recoveryAction.returnOwnerAgentId) {
-      await ensureProviderQuotaWaitRecoveryMonitor({
-        issue: input.issue,
-        latestRun: input.latestRun,
-        actionId: recoveryAction.id,
-        agentId: recoveryAction.returnOwnerAgentId,
-      });
-    }
     const blockerIds = await existingUnresolvedBlockerIssueIds(input.issue.companyId, input.issue.id);
     const updated = await issuesSvc.update(input.issue.id, {
       status: "blocked",
       blockedByIssueIds: blockerIds,
       assigneeAgentId: recoveryAction.ownerAgentId ?? input.issue.assigneeAgentId,
+      expectedCurrent: issueExpectation(input.issue),
     });
-    if (!updated) return null;
-    if (isProviderQuotaWait) return updated;
+    if (!updated) {
+      // The issue moved on between the check above and the locked write. Retire
+      // the action this call just opened; leave older ones to their owner.
+      if (recoveryAction.attemptCount === 1) {
+        await recoveryActionsSvc.resolveActiveForIssue({
+          companyId: input.issue.companyId,
+          sourceIssueId: input.issue.id,
+          actionId: recoveryAction.id,
+          status: "cancelled",
+          outcome: "cancelled",
+          resolutionNote: "Issue status or assignee changed before the escalation was applied.",
+        });
+      }
+      return null;
+    }
+    if (isProviderQuotaWait) {
+      if (recoveryAction.returnOwnerAgentId) {
+        await ensureProviderQuotaWaitRecoveryMonitor({
+          issue: input.issue,
+          latestRun: input.latestRun,
+          actionId: recoveryAction.id,
+          agentId: recoveryAction.returnOwnerAgentId,
+        });
+      }
+      return updated;
+    }
 
     const recoveryOwner = recoveryAction.ownerAgentId ? await getAgent(recoveryAction.ownerAgentId) : null;
     const sourceAssignee = input.issue.assigneeAgentId ? await getAgent(input.issue.assigneeAgentId) : null;
@@ -3485,19 +3535,23 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         .select({
           status: issues.status,
           assigneeAgentId: issues.assigneeAgentId,
+          assigneeUserId: issues.assigneeUserId,
         })
         .from(issues)
         .where(eq(issues.id, input.issue.id))
         .limit(1);
+      // Only undo the wake's own checkout (blocked -> in_progress). Any other
+      // status or assignee is a newer decision and must stand.
       if (
         currentIssue &&
-        (currentIssue.status !== "blocked" ||
-          currentIssue.assigneeAgentId !== recoveryAction.ownerAgentId)
+        currentIssue.status === "in_progress" &&
+        currentIssue.assigneeAgentId === recoveryAction.ownerAgentId
       ) {
         const reblocked = await issuesSvc.update(input.issue.id, {
           status: "blocked",
           blockedByIssueIds: blockerIds,
           assigneeAgentId: recoveryAction.ownerAgentId,
+          expectedCurrent: currentIssue,
         });
         if (reblocked) return reblocked;
       }
@@ -3592,6 +3646,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     const updated = await issuesSvc.update(input.issue.id, {
       ...transition.patch,
       executionPolicy: policy,
+      expectedCurrent: issueExpectation(input.issue),
     });
     if (!updated) return null;
 

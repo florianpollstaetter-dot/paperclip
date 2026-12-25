@@ -272,6 +272,14 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(await svc.getActiveForIssue(randomUUID(), sourceIssueId)).toBeNull();
   });
 
+  // A second escalation only happens once the issue is being worked on again.
+  async function restrandIssue(issue: typeof issues.$inferSelect) {
+    await db
+      .update(issues)
+      .set({ status: issue.status, assigneeAgentId: issue.assigneeAgentId })
+      .where(eq(issues.id, issue.id));
+  }
+
   it("escalates stranded assigned work into a source action instead of a recovery issue", async () => {
     const { companyId, managerId, coderId, sourceIssue } = await seedCompany();
     const enqueueWakeup = vi.fn(async () => null);
@@ -292,6 +300,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       latestRun,
       comment: "Automatic continuation recovery failed.",
     });
+    await restrandIssue(sourceIssue);
     await recovery.escalateStrandedAssignedIssue({
       issue: sourceIssue,
       previousStatus: "in_progress",
@@ -1015,6 +1024,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       latestRun: firstLatestRun,
       comment: "Automatic continuation recovery failed.",
     });
+    await restrandIssue(sourceIssue);
     await recovery.escalateStrandedAssignedIssue({
       issue: sourceIssue,
       previousStatus: "in_progress",
@@ -1102,6 +1112,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .update(issueComments)
       .set({ body: "Workspace recovery was already escalated." })
       .where(eq(issueComments.issueId, sourceIssue.id));
+    await restrandIssue(sourceIssue);
     await recovery.escalateStrandedAssignedIssue({
       issue: sourceIssue,
       previousStatus: "in_progress",
@@ -1199,6 +1210,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       ...firstLatestRun,
       id: randomUUID(),
     };
+    await restrandIssue(sourceIssue);
     await recovery.escalateStrandedAssignedIssue({
       issue: sourceIssue,
       previousStatus: "in_progress",
